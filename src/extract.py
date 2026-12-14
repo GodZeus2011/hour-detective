@@ -4,6 +4,7 @@ import tempfile
 import urllib.request
 import numpy as np
 import pandas as pd
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 def extract_video_frames(video_url, target_fps=2.0):
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4")
@@ -102,17 +103,73 @@ def compute_frame_features(frames, timestamps, duration, is_lookout):
 
     return features
 
-if __name__ == "__main__":
-    df = pd.read_json("data/train.json")
+def make_frame_labels(timestamps, segments, duration):
+    y = np.zeros(len(timestamps), dtype=np.int64)
+    for start, end in segments:
+        clamped_end = min(float(end), float(duration))
+        mask = (timestamps >= float(start)) & (timestamps <= clamped_end)
+        y[mask] = 1
+    return y
 
-    for name in ["lookout", "lapse-legacy"]:
-        row = df[df["video_url"].str.contains(name)].iloc[0]
+def process_and_cache_video(row, cache_dir):
+    vid = row["id"]
+    out_path = os.path.join(cache_dir, f"{vid}.npz")
+    if os.path.exists(out_path):
+        return vid, "skipped"
+
+    try:
         frames, timestamps = extract_video_frames(row["video_url"])
-        X = compute_frame_features(
-            frames,
-            timestamps,
-            duration=row["duration"],
-            is_lookout=int(name == "lookout"),
+        is_lookout = int("lookout" in row["video_url"])
+        X = compute_frame_features(frames, timestamps, row["duration"], is_lookout)
+        y = make_frame_labels(timestamps, row["segments"], row["duration"])
+        segs = np.array(row["segments"], dtype=np.float32).reshape(-1, 2)
+
+        np.savez_compressed(
+            out_path,
+            X=X,
+            y=y,
+            timestamps=timestamps,
+            segments=segs,
+            duration=np.float32(row["duration"]),
+            fold=np.int64(row["fold"]),
         )
-        print(f"{name}: frames={frames.shape}, X={X.shape}, has_nan={np.isnan(X).any()}")
-                
+        return vid, "ok"
+    except Exception as e:
+        return vid, f"error: {e}"
+
+def build_cache(sample_per_group=40, cache_dir="data/cache", max_workers=12):
+    os.makedirs(cache_dir, exist_ok=True)
+
+    train_df = pd.read_json("data/train.json")
+    folds_df = pd.read_csv("data/folds.csv")
+    df = train_df.merge(folds_df[["id", "fold"]], on="id")
+    df["has_unfocused"] = df["segments"].apply(len) > 0
+
+    subset = (
+        df.groupby(["fold", "has_unfocused"], group_keys=False)
+        .sample(n=sample_per_group, random_state=42)
+        .reset_index(drop=True)
+    )
+
+    print(f"Caching {len(subset)} videos into {cache_dir}...")
+    rows = [row for _, row in subset.iterrows()]
+    counts = {"ok": 0, "skipped": 0, "error": 0}
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [pool.submit(process_and_cache_video, r, cache_dir) for r in rows]
+        for idx, future in enumerate(as_completed(futures), 1):
+            vid, status = future.result()
+            if status == "ok":
+                counts["ok"] += 1
+            elif status == "skipped":
+                counts["skipped"] += 1
+            else:
+                counts["error"] += 1
+                print(f"  [{vid}] {status}")
+
+            if idx % 50 == 0 or idx == len(rows):
+                print(f"Progress: {idx}/{len(rows)} | {counts}")
+
+
+if __name__ == "__main__":
+    build_cache(sample_per_group=40)
