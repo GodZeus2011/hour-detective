@@ -53,7 +53,7 @@ def predict_single_video(
 def run_inference(
     input_path="data/test.json",
     output_path="submissions/submission.json",
-    model_path="models/ensemble_v3.joblib",
+    model_path="models/ensemble_v4.joblib",
     max_workers=12,
     limit=None,
 ):
@@ -131,7 +131,7 @@ if __name__ == "__main__":
         "--output", default="submissions/submission.json", help="Path to output JSON"
     )
     parser.add_argument(
-        "--model", default="models/ensemble_v3.joblib", help="Path to trained model bundle"
+        "--model", default="models/ensemble_v4.joblib", help="Path to trained model bundle"
     )
     parser.add_argument(
         "--workers", type=int, default=12, help="Parallel download/inference workers"

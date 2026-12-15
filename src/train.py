@@ -76,7 +76,7 @@ def probs_to_segments(
 
 
 def train_and_evaluate():
-    videos = load_cached_videos("data/cache")
+    videos = load_cached_videos("data/cache_v2")
     feature_names = get_feature_names()
     print(f"Loaded {len(videos)} cached videos with {len(feature_names)} features.")
 
