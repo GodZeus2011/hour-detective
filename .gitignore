@@ -6,3 +6,4 @@ submissions/
 catboost_info/
 models/*
 !models/ensemble_v3.joblib
+!models/ensemble_v4.joblib
