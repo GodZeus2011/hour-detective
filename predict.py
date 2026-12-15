@@ -9,7 +9,6 @@ import joblib
 import numpy as np
 import pandas as pd
 
-# Ensure src/ modules can be imported cleanly from root
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
 
 from extract import compute_frame_features, extract_video_frames
@@ -17,7 +16,9 @@ from features import add_temporal_features
 from train import probs_to_segments
 
 
-def predict_single_video(row, models, threshold, merge_gap, min_duration):
+def predict_single_video(
+    row, lgb_models, cat_models, cat_weight, threshold, merge_gap, min_duration
+):
     vid = row["id"]
     duration = float(row["duration"])
     video_url = row["video_url"]
@@ -31,9 +32,9 @@ def predict_single_video(row, models, threshold, merge_gap, min_duration):
         X_base = compute_frame_features(frames, timestamps, duration, is_lookout)
         X_full = add_temporal_features(X_base)
 
-        # Average probabilities across all 5 person-grouped folds
-        fold_probs = [m.predict_proba(X_full)[:, 1] for m in models]
-        avg_probs = np.mean(fold_probs, axis=0)
+        lgb_prob = np.mean([m.predict_proba(X_full)[:, 1] for m in lgb_models], axis=0)
+        cat_prob = np.mean([m.predict_proba(X_full)[:, 1] for m in cat_models], axis=0)
+        avg_probs = (1.0 - cat_weight) * lgb_prob + cat_weight * cat_prob
 
         segments = probs_to_segments(
             avg_probs,
@@ -46,14 +47,13 @@ def predict_single_video(row, models, threshold, merge_gap, min_duration):
         return {"id": vid, "segments": segments}, "ok"
 
     except Exception as e:
-        # Safe fallback so one bad URL never crashes the full submission run
         return {"id": vid, "segments": []}, f"error: {e}"
 
 
 def run_inference(
     input_path="data/test.json",
     output_path="submissions/submission.json",
-    model_path="models/lgb_v2.joblib",
+    model_path="models/ensemble_v3.joblib",
     max_workers=12,
     limit=None,
 ):
@@ -64,7 +64,9 @@ def run_inference(
 
     t0 = time.time()
     bundle = joblib.load(model_path)
-    models = bundle["models"]
+    lgb_models = bundle["lgb_models"]
+    cat_models = bundle["cat_models"]
+    cat_weight = bundle["cat_weight"]
     threshold = bundle["threshold"]
     merge_gap = bundle["merge_gap"]
     min_duration = bundle["min_duration"]
@@ -78,14 +80,21 @@ def run_inference(
     counts = {"ok": 0, "empty": 0, "error": 0}
 
     print(
-        f"Running inference on {len(rows)} videos "
-        f"(threshold={threshold}, merge_gap={merge_gap}, min_duration={min_duration})..."
+        f"Running ensemble inference on {len(rows)} videos "
+        f"(cat_weight={cat_weight}, threshold={threshold}, merge_gap={merge_gap}, min_duration={min_duration})..."
     )
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         future_to_idx = {
             pool.submit(
-                predict_single_video, r, models, threshold, merge_gap, min_duration
+                predict_single_video,
+                r,
+                lgb_models,
+                cat_models,
+                cat_weight,
+                threshold,
+                merge_gap,
+                min_duration,
             ): idx
             for idx, r in enumerate(rows)
         }
@@ -122,7 +131,7 @@ if __name__ == "__main__":
         "--output", default="submissions/submission.json", help="Path to output JSON"
     )
     parser.add_argument(
-        "--model", default="models/lgb_v2.joblib", help="Path to trained model bundle"
+        "--model", default="models/ensemble_v3.joblib", help="Path to trained model bundle"
     )
     parser.add_argument(
         "--workers", type=int, default=12, help="Parallel download/inference workers"

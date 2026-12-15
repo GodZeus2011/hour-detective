@@ -1,6 +1,7 @@
 import glob
 import os
 
+from catboost import CatBoostClassifier
 import joblib
 import lightgbm as lgb
 import numpy as np
@@ -29,13 +30,19 @@ def load_cached_videos(cache_dir="data/cache"):
         )
     return videos
 
+def smooth_probs(probs):
+    if len(probs) < 3:
+        return probs
+    padded = np.pad(probs, (1, 1), mode="edge")
+    return 0.2 * padded[:-2] + 0.6 * padded[1:-1] + 0.2 * padded[2:]
 
 def probs_to_segments(
-    probs, timestamps, duration, threshold=0.3, merge_gap=0.5, min_duration=0.5
+    probs, timestamps, duration, threshold=0.3, merge_gap=0.5, min_duration=1.0
 ):
     if len(probs) == 0:
         return []
 
+    probs = smooth_probs(probs)
     active = probs >= threshold
     raw_segments = []
     in_seg = False
@@ -73,9 +80,10 @@ def train_and_evaluate():
     feature_names = get_feature_names()
     print(f"Loaded {len(videos)} cached videos with {len(feature_names)} features.")
 
-    oof_probs = [None] * len(videos)
-    models = []
-    importances = np.zeros(len(feature_names), dtype=np.float64)
+    oof_lgb = [None] * len(videos)
+    oof_cat = [None] * len(videos)
+    lgb_models = []
+    cat_models = []
 
     for fold in range(5):
         train_idx = [i for i, v in enumerate(videos) if v["fold"] != fold]
@@ -87,8 +95,8 @@ def train_and_evaluate():
         X_val = np.vstack([videos[i]["X"] for i in val_idx])
         y_val = np.concatenate([videos[i]["y"] for i in val_idx])
 
-        model = lgb.LGBMClassifier(
-            n_estimators=800,
+        model_lgb = lgb.LGBMClassifier(
+            n_estimators=1000,
             learning_rate=0.03,
             num_leaves=31,
             min_child_samples=40,
@@ -96,67 +104,106 @@ def train_and_evaluate():
             subsample=0.8,
             subsample_freq=1,
             reg_alpha=1.0,
-            reg_lambda=1.0,
+            reg_lambda=2.0,
             random_state=42 + fold,
             n_jobs=-1,
             verbose=-1,
         )
 
-        model.fit(
+        model_lgb.fit(
             X_train,
             y_train,
             eval_set=[(X_val, y_val)],
             callbacks=[lgb.early_stopping(60, verbose=False)],
         )
-        models.append(model)
-        importances += model.booster_.feature_importance(importance_type="gain") / 5.0
+        lgb_models.append(model_lgb)
+
+        model_cat = CatBoostClassifier(
+            iterations=1200,
+            learning_rate=0.04,
+            depth=6,
+            l2_leaf_reg=5.0,
+            random_seed=42 + fold,
+            thread_count=-1,
+            verbose=0,
+        )
+        model_cat.fit(
+            X_train,
+            y_train,
+            eval_set=(X_val, y_val),
+            early_stopping_rounds=60,
+            verbose=False,
+        )
+        cat_models.append(model_cat)
 
         for i in val_idx:
-            oof_probs[i] = model.predict_proba(videos[i]["X"])[:, 1]
+            oof_lgb[i] = model_lgb.predict_proba(videos[i]["X"])[:, 1]
+            oof_cat[i] = model_cat.predict_proba(videos[i]["X"])[:, 1]
 
-        print(f"Fold {fold} trained (best_iteration={model.best_iteration_})")
-
-    top_idx = np.argsort(importances)[::-1][:15]
-    print("\nTop 15 features by gain:")
-    for rank, idx in enumerate(top_idx, 1):
-        print(f"  {rank:2d}. {feature_names[idx]:<28s} {importances[idx]:.1f}")
+        print(
+            f"Fold {fold} | LGB iter={model_lgb.best_iteration_} | CAT iter={model_cat.get_best_iteration()}"
+        )
 
     actuals = [v["segments"] for v in videos]
-    best_params = {"threshold": 0.25, "merge_gap": 0.5, "min_duration": 0.5}
+
+    for name, probs_list in [("LightGBM only", oof_lgb), ("CatBoost only", oof_cat)]:
+        score = f1(
+            actuals,
+            [
+                probs_to_segments(
+                    probs_list[i],
+                    videos[i]["timestamps"],
+                    videos[i]["duration"],
+                    threshold=0.275,
+                    merge_gap=1.0,
+                    min_duration=1.0,
+                )
+                for i in range(len(videos))
+            ],
+        )
+        print(f"{name} (default params) -> OOF micro-F1 = {score:.4f}")
+
+    best_params = {"cat_weight": 0.45, "threshold": 0.275, "merge_gap": 1.0, "min_duration": 1.0}
     best_score = -1.0
 
-    for merge_gap in (0.5, 1.0, 1.5):
-        for min_dur in (0.5, 1.0):
-            for thresh in np.arange(0.10, 0.525, 0.025):
-                preds = [
-                    probs_to_segments(
-                        oof_probs[i],
-                        videos[i]["timestamps"],
-                        videos[i]["duration"],
-                        threshold=float(thresh),
-                        merge_gap=merge_gap,
-                        min_duration=min_dur,
-                    )
-                    for i in range(len(videos))
-                ]
-                score = f1(actuals, preds)
-                if score > best_score:
-                    best_score = score
-                    best_params = {
-                        "threshold": round(float(thresh), 4),
-                        "merge_gap": merge_gap,
-                        "min_duration": min_dur,
-                    }
+    for cat_w in (0.35, 0.45, 0.55):
+        blended = [(1.0 - cat_w) * oof_lgb[i] + cat_w * oof_cat[i] for i in range(len(videos))]
+        for merge_gap in (0.5, 1.0, 1.5):
+            for min_dur in (0.5, 1.0):
+                for thresh in np.arange(0.175, 0.475, 0.025):
+                    preds = [
+                        probs_to_segments(
+                            blended[i],
+                            videos[i]["timestamps"],
+                            videos[i]["duration"],
+                            threshold=float(thresh),
+                            merge_gap=merge_gap,
+                            min_duration=min_dur,
+                        )
+                        for i in range(len(videos))
+                    ]
+                    score = f1(actuals, preds)
+                    if score > best_score:
+                        best_score = score
+                        best_params = {
+                            "cat_weight": cat_w,
+                            "threshold": round(float(thresh), 4),
+                            "merge_gap": merge_gap,
+                            "min_duration": min_dur,
+                        }
 
-    print(f"\nBest OOF micro-F1: {best_score:.4f} | params={best_params}")
+    print(f"\nBest Ensemble OOF micro-F1: {best_score:.4f} | params={best_params}")
 
     os.makedirs("models", exist_ok=True)
     joblib.dump(
-        {"models": models, **best_params},
-        "models/lgb_v2.joblib",
+        {
+            "lgb_models": lgb_models,
+            "cat_models": cat_models,
+            **best_params,
+        },
+        "models/ensemble_v3.joblib",
     )
-    print("Saved models/lgb_v2.joblib")
-
+    print("Saved models/ensemble_v3.joblib")
 
 if __name__ == "__main__":
     train_and_evaluate()
