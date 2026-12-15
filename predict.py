@@ -11,13 +11,21 @@ import pandas as pd
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
 
+from auto_optimize import probs_to_segments
 from extract import compute_frame_features, extract_video_frames
 from features import add_temporal_features
-from train import probs_to_segments
 
 
 def predict_single_video(
-    row, lgb_models, cat_models, cat_weight, threshold, merge_gap, min_duration
+    row,
+    lgb_models,
+    cat_models,
+    cat_weight,
+    threshold,
+    peak_threshold,
+    merge_gap,
+    min_duration,
+    kernel_name,
 ):
     vid = row["id"]
     duration = float(row["duration"])
@@ -41,8 +49,10 @@ def predict_single_video(
             timestamps,
             duration,
             threshold=threshold,
+            peak_threshold=peak_threshold,
             merge_gap=merge_gap,
             min_duration=min_duration,
+            kernel_name=kernel_name,
         )
         return {"id": vid, "segments": segments}, "ok"
 
@@ -68,8 +78,10 @@ def run_inference(
     cat_models = bundle["cat_models"]
     cat_weight = bundle["cat_weight"]
     threshold = bundle["threshold"]
+    peak_threshold = bundle.get("peak_threshold", threshold)
     merge_gap = bundle["merge_gap"]
     min_duration = bundle["min_duration"]
+    kernel_name = bundle.get("kernel_name", "tri3")
 
     df = pd.read_json(input_path)
     if limit is not None:
@@ -81,7 +93,8 @@ def run_inference(
 
     print(
         f"Running ensemble inference on {len(rows)} videos "
-        f"(cat_weight={cat_weight}, threshold={threshold}, merge_gap={merge_gap}, min_duration={min_duration})..."
+        f"(cat_weight={cat_weight}, threshold={threshold}, peak={peak_threshold}, "
+        f"merge_gap={merge_gap}, kernel={kernel_name})..."
     )
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -93,8 +106,10 @@ def run_inference(
                 cat_models,
                 cat_weight,
                 threshold,
+                peak_threshold,
                 merge_gap,
                 min_duration,
+                kernel_name,
             ): idx
             for idx, r in enumerate(rows)
         }
