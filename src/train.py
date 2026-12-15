@@ -10,7 +10,7 @@ from features import add_temporal_features, get_feature_names
 from metrics import f1
 
 
-def load_cached_videos(cache_dir="data/cache"):
+def load_cached_videos(cache_dir="data/cache_v2"):
     videos = []
     for path in sorted(glob.glob(os.path.join(cache_dir, "*.npz"))):
         data = np.load(path)
@@ -201,9 +201,9 @@ def train_and_evaluate():
             "cat_models": cat_models,
             **best_params,
         },
-        "models/ensemble_v3.joblib",
+        "models/ensemble_v4.joblib",
     )
-    print("Saved models/ensemble_v3.joblib")
+    print("Saved models/ensemble_v4.joblib")
 
 if __name__ == "__main__":
     train_and_evaluate()
