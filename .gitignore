@@ -1,4 +1,8 @@
 .venv/
+__pycache__/
+*.pyc
 data/
 submissions/
-__pycache__/
+catboost_info/
+models/*
+!models/ensemble_v3.joblib

@@ -172,4 +172,4 @@ def build_cache(sample_per_group=40, cache_dir="data/cache", max_workers=12):
 
 
 if __name__ == "__main__":
-    build_cache(sample_per_group=40)
+    build_cache(sample_per_group=150)
