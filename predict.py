@@ -159,9 +159,10 @@ def run_inference(
     if output_path.endswith(".csv"):
         with open(output_path, "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
-            writer.writerow(["id", "segments"])
+            writer.writerow(["id", "start", "end"])
             for item in results:
-                writer.writerow([item["id"], json.dumps(item["segments"])])
+                for start, end in item["segments"]:
+                    writer.writerow([item["id"], start, end])
     else:
         with open(output_path, "w", encoding="utf-8") as f:
             json.dump(results, f, indent=2)
