@@ -6,3 +6,6 @@ submissions/
 catboost_info/
 models/*
 !models/ensemble_v4.joblib
+train/
+test/
+predictions.csv
