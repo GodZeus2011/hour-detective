@@ -68,10 +68,12 @@ def run_inference(
     max_workers=12,
     limit=None,
 ):
-    if not os.path.exists(input_path):
-        raise FileNotFoundError(
-            f"Input file not found: {input_path}. Pass --input data/train.json --output submissions/dry_run.json --limit 20 for a local dry run."
-        )
+    if not os.path.exists(input_path) and os.path.exists("data/train.json"):
+        print("test/videos.csv not found locally; falling back to data/train.json (first 20 videos).")
+        input_path = "data/train.json"
+        output_path = "submissions/dry_run.json"
+        if limit is None:
+            limit = 20
 
     t0 = time.time()
     bundle = joblib.load(model_path)
