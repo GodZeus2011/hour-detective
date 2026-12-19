@@ -1,5 +1,6 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import csv
 import json
 import os
 import sys
@@ -61,15 +62,15 @@ def predict_single_video(
 
 
 def run_inference(
-    input_path="data/test.json",
-    output_path="submissions/submission.json",
+    input_path="test/videos.csv",
+    output_path="predictions.csv",
     model_path="models/ensemble_v4.joblib",
     max_workers=12,
     limit=None,
 ):
     if not os.path.exists(input_path):
         raise FileNotFoundError(
-            f"Input file not found: {input_path}. Pass --input data/train.json --limit 20 for a dry run."
+            f"Input file not found: {input_path}. Pass --input data/train.json --output submissions/dry_run.json --limit 20 for a local dry run."
         )
 
     t0 = time.time()
@@ -83,7 +84,11 @@ def run_inference(
     min_duration = bundle["min_duration"]
     kernel_name = bundle.get("kernel_name", "tri3")
 
-    df = pd.read_json(input_path)
+    if input_path.endswith(".csv"):
+        df = pd.read_csv(input_path)
+    else:
+        df = pd.read_json(input_path)
+
     if limit is not None:
         df = df.head(limit).copy()
 
@@ -132,8 +137,15 @@ def run_inference(
                 print(f"Processed {done_count}/{len(rows)} in {elapsed:.1f}s | {counts}")
 
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
-    with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(results, f, indent=2)
+    if output_path.endswith(".csv"):
+        with open(output_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(["id", "segments"])
+            for item in results:
+                writer.writerow([item["id"], json.dumps(item["segments"])])
+    else:
+        with open(output_path, "w", encoding="utf-8") as f:
+            json.dump(results, f, indent=2)
 
     total_time = time.time() - t0
     print(f"\nSaved {len(results)} predictions to {output_path} in {total_time:.1f}s.")
@@ -141,9 +153,9 @@ def run_inference(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Generate Haggle focus predictions.")
-    parser.add_argument("--input", default="data/test.json", help="Path to input JSON")
+    parser.add_argument("--input", default="test/videos.csv", help="Path to input CSV or JSON")
     parser.add_argument(
-        "--output", default="submissions/submission.json", help="Path to output JSON"
+        "--output", default="predictions.csv", help="Path to output CSV or JSON"
     )
     parser.add_argument(
         "--model", default="models/ensemble_v4.joblib", help="Path to trained model bundle"
