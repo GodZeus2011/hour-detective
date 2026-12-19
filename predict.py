@@ -10,7 +10,8 @@ import joblib
 import numpy as np
 import pandas as pd
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(SCRIPT_DIR, "src"))
 
 from auto_optimize import probs_to_segments
 from extract import compute_frame_features, extract_video_frames
@@ -28,11 +29,13 @@ def predict_single_video(
     min_duration,
     kernel_name,
 ):
-    vid = row["id"]
-    duration = float(row["duration"])
-    video_url = row["video_url"]
-
+    vid = str(row.get("id", ""))
     try:
+        duration = float(row.get("duration", 0.0))
+        video_url = str(row.get("video_url", "")).strip()
+        if not video_url or duration <= 0:
+            return {"id": vid, "segments": []}, "empty"
+
         frames, timestamps = extract_video_frames(video_url, target_fps=2.0)
         if len(frames) == 0:
             return {"id": vid, "segments": []}, "empty"
@@ -62,18 +65,32 @@ def predict_single_video(
 
 
 def run_inference(
-    input_path="test/videos.csv",
-    output_path="predictions.csv",
-    model_path="models/ensemble_v4.joblib",
+    input_path=None,
+    output_path=None,
+    model_path=None,
     max_workers=12,
     limit=None,
 ):
-    if not os.path.exists(input_path) and os.path.exists("data/train.json"):
-        print("test/videos.csv not found locally; falling back to data/train.json (first 20 videos).")
-        input_path = "data/train.json"
-        output_path = "submissions/dry_run.json"
-        if limit is None:
-            limit = 20
+    if model_path is None:
+        model_path = os.path.join(SCRIPT_DIR, "models", "ensemble_v4.joblib")
+
+    if input_path is None:
+        haggle_csv = os.path.join(SCRIPT_DIR, "test", "videos.csv")
+        local_json = os.path.join(SCRIPT_DIR, "data", "train.json")
+        if os.path.exists(haggle_csv):
+            input_path = haggle_csv
+            output_path = output_path or os.path.join(SCRIPT_DIR, "predictions.csv")
+        elif os.path.exists(local_json):
+            print("test/videos.csv not found; running local 20-video dry run on data/train.json.")
+            input_path = local_json
+            output_path = output_path or os.path.join(SCRIPT_DIR, "submissions", "dry_run.json")
+            if limit is None:
+                limit = 20
+        else:
+            raise FileNotFoundError(f"Neither {haggle_csv} nor {local_json} was found.")
+
+    if output_path is None:
+        output_path = os.path.join(SCRIPT_DIR, "predictions.csv")
 
     t0 = time.time()
     bundle = joblib.load(model_path)
@@ -94,7 +111,7 @@ def run_inference(
     if limit is not None:
         df = df.head(limit).copy()
 
-    rows = [row for _, row in df.iterrows()]
+    rows = [row.to_dict() for _, row in df.iterrows()]
     results = [None] * len(rows)
     counts = {"ok": 0, "empty": 0, "error": 0}
 
@@ -155,19 +172,11 @@ def run_inference(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Generate Haggle focus predictions.")
-    parser.add_argument("--input", default="test/videos.csv", help="Path to input CSV or JSON")
-    parser.add_argument(
-        "--output", default="predictions.csv", help="Path to output CSV or JSON"
-    )
-    parser.add_argument(
-        "--model", default="models/ensemble_v4.joblib", help="Path to trained model bundle"
-    )
-    parser.add_argument(
-        "--workers", type=int, default=12, help="Parallel download/inference workers"
-    )
-    parser.add_argument(
-        "--limit", type=int, default=None, help="Optional row limit for dry runs"
-    )
+    parser.add_argument("--input", default=None, help="Path to input CSV or JSON")
+    parser.add_argument("--output", default=None, help="Path to output CSV or JSON")
+    parser.add_argument("--model", default=None, help="Path to trained model bundle")
+    parser.add_argument("--workers", type=int, default=12, help="Parallel workers")
+    parser.add_argument("--limit", type=int, default=None, help="Optional row limit")
     args = parser.parse_args()
 
     run_inference(
