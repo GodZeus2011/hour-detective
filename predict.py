@@ -6,7 +6,9 @@ import numpy as np
 from lightgbm import LGBMClassifier
 from scipy.ndimage import uniform_filter1d
 from sklearn.model_selection import GroupKFold
+from catboost import CatBoostClassifier
 
+CAT_WEIGHT = 0.75
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 TRAIN_JSON = os.path.join(SCRIPT_DIR, "train", "train.json")
 TRAIN_EMB = os.path.join(SCRIPT_DIR, "train", "embeddings.npz")
@@ -50,7 +52,6 @@ def shrink(x, y, ratio=3, seed=0):
     return x[keep], y[keep]
 
 def stretches(chance, threshold=THRESHOLD, width=SMOOTH_WIDTH, min_seconds=MIN_SECONDS, max_gap=MAX_GAP):
-    """Per-second chances in, (start, end) pairs out."""
     if len(chance) == 0:
         return []
     chance = uniform_filter1d(chance, width, mode="nearest")
@@ -97,7 +98,7 @@ def main():
 
     print(f"Loaded {len(xs)} train videos (skipped {len(skip_ids)} test ids) in {time.time() - t0:.1f}s")
 
-    models = []
+    lgb_models, cat_models = [], []
     idx = np.arange(len(xs))
     groups = np.array(groups)
     for fold, (tr_idx, _) in enumerate(GroupKFold(n_splits=5).split(idx, groups=groups)):
@@ -107,17 +108,27 @@ def main():
             ratio=3,
             seed=fold,
         )
-        m = LGBMClassifier(
+        m_lgb = LGBMClassifier(
             n_estimators=200,
             learning_rate=0.05,
             random_state=fold,
             n_jobs=-1,
             verbose=-1,
         )
-        m.fit(X_tr, y_tr)
-        models.append(m)
+        m_lgb.fit(X_tr, y_tr)
+        lgb_models.append(m_lgb)
 
-    print(f"Trained 5-fold LightGBM ensemble in {time.time() - t0:.1f}s")
+        m_cat = CatBoostClassifier(
+            iterations=400,
+            learning_rate=0.05,
+            depth=6,
+            random_seed=fold,
+            verbose=0,
+        )
+        m_cat.fit(X_tr, y_tr)
+        cat_models.append(m_cat)
+
+    print(f"Trained 5-fold LightGBM + CatBoost ensemble in {time.time() - t0:.1f}s")
 
     total_rows = 0
     flagged_videos = 0
@@ -132,7 +143,9 @@ def main():
             if len(seconds) == 0:
                 continue
             X_te = change(seconds)
-            chance = np.mean([m.predict_proba(X_te)[:, 1] for m in models], axis=0)
+            p_lgb = np.mean([m.predict_proba(X_te)[:, 1] for m in lgb_models], axis=0)
+            p_cat = np.mean([m.predict_proba(X_te)[:, 1] for m in cat_models], axis=0)
+            chance = (1.0 - CAT_WEIGHT) * p_lgb + CAT_WEIGHT * p_cat
             dur = float(row["duration"])
             segs = stretches(chance)
             if segs:
