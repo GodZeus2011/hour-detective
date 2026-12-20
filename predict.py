@@ -3,15 +3,13 @@ import json
 import os
 import time
 import numpy as np
+import torch
+import torch.nn as nn
+from catboost import CatBoostClassifier
 from lightgbm import LGBMClassifier
 from scipy.ndimage import uniform_filter1d
 from sklearn.model_selection import GroupKFold
-from catboost import CatBoostClassifier
 
-import torch
-import torch.nn as nn
-
-CAT_WEIGHT = 0.75
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 TRAIN_JSON = os.path.join(SCRIPT_DIR, "train", "train.json")
 TRAIN_EMB = os.path.join(SCRIPT_DIR, "train", "embeddings.npz")
@@ -20,14 +18,11 @@ TEST_EMB = os.path.join(SCRIPT_DIR, "test", "embeddings.npz")
 OUT_CSV = os.path.join(SCRIPT_DIR, "predictions.csv")
 MODELS_DIR = os.path.join(SCRIPT_DIR, "models")
 
-SMOOTH_WIDTH = 5
+# Winning Level-2 Stacker post-processing (0.5723 OOF F1)
+THRESHOLD = 0.30
+SMOOTH_WIDTH = 7
 MIN_SECONDS = 3
-MAX_GAP = 0
-
-TAB_WEIGHT = 0.70
-GRU_WEIGHT = 0.10
-CONV_WEIGHT = 0.20
-THRESHOLD = 0.45
+MAX_GAP = 2
 
 
 def labels(video, seconds):
@@ -53,14 +48,15 @@ def change(x, lags=(1, 2, 3, 5, 10)):
     return np.hstack(columns)
 
 
-def shrink(x, y, ratio=3, seed=0):
-    rng = np.random.default_rng(seed)
-    unfocused = np.flatnonzero(y == 1)
-    focused_all = np.flatnonzero(y == 0)
-    n_keep = min(len(focused_all), ratio * len(unfocused))
-    focused = rng.choice(focused_all, n_keep, replace=False)
-    keep = np.concatenate([unfocused, focused])
-    return x[keep], y[keep]
+def build_meta_features(lags, prob_cols):
+    feats = [lags]
+    for p in prob_cols:
+        feats.append(p[:, None])
+        for w in (3, 5, 11):
+            rm = uniform_filter1d(p, w, mode="nearest")
+            feats.append(rm[:, None])
+            feats.append((p - rm)[:, None])
+    return np.hstack(feats).astype(np.float32)
 
 
 def stretches(chance, threshold=THRESHOLD, width=SMOOTH_WIDTH, min_seconds=MIN_SECONDS, max_gap=MAX_GAP):
@@ -141,6 +137,17 @@ class ConvBiGRU(nn.Module):
         return self.head(out).squeeze(-1)
 
 
+def load_fold_models(cls, prefix):
+    models = []
+    for fold in range(5):
+        m = cls(in_dim=522, hidden=96)
+        path = os.path.join(MODELS_DIR, f"{prefix}_fold{fold}.pt")
+        m.load_state_dict(torch.load(path, map_location="cpu"))
+        m.eval()
+        models.append(m)
+    return models
+
+
 def main():
     t0 = time.time()
     test_emb = np.load(TEST_EMB)
@@ -152,67 +159,72 @@ def main():
     with open(TRAIN_JSON, encoding="utf-8") as f:
         raw_train = json.load(f)
 
-    xs, ys, groups = [], [], []
+    # Load all 3 neural families on CPU
+    gru_models = load_fold_models(ClipBiGRU, "bigru")
+    conv_models = load_fold_models(ConvBiGRU, "conv_bigru")
+    dice_models = load_fold_models(ConvBiGRU, "conv_dice")
+    print(f"Loaded 15 neural fold weights (ClipBiGRU, ConvBiGRU, ConvDice) in {time.time() - t0:.1f}s")
+
+    # Build Level-2 meta-training features using out-of-fold predictions
+    # Match each train video's assigned fold model to prevent in-sample leakage
+    videos, raw_xs, lags_list, ys, groups = [], [], [], [], []
     for video in raw_train:
         vid = video["id"]
         if vid in skip_ids or vid not in train_emb:
             continue
-        x = train_emb[vid]
+        x = train_emb[vid].astype(np.float32)
         if len(x) == 0:
             continue
-        xs.append(change(x.astype(np.float32)))
+        videos.append(video)
+        raw_xs.append(x)
+        lags_list.append(change(x))
         ys.append(labels(video, len(x)))
         groups.append(video["person"])
 
-    print(f"Loaded {len(xs)} train videos (skipped {len(skip_ids)} test ids) in {time.time() - t0:.1f}s")
-
-    lgb_models, cat_models = [], []
-    idx = np.arange(len(xs))
     groups = np.array(groups)
-    for fold, (tr_idx, _) in enumerate(GroupKFold(n_splits=5).split(idx, groups=groups)):
-        X_tr, y_tr = shrink(
-            np.concatenate([xs[i] for i in tr_idx]),
-            np.concatenate([ys[i] for i in tr_idx]),
-            ratio=3,
-            seed=fold,
-        )
+    meta_xs = [None] * len(videos)
+    with torch.no_grad():
+        for fold, (_, va) in enumerate(GroupKFold(n_splits=5).split(np.arange(len(videos)), groups=groups)):
+            m_gru = gru_models[fold]
+            m_conv = conv_models[fold]
+            m_dice = dice_models[fold]
+            for i in va:
+                X_full = np.hstack([raw_xs[i], lags_list[i]])
+                xt = torch.from_numpy(X_full).unsqueeze(0)
+                lt = torch.tensor([len(X_full)], dtype=torch.long)
+                p_gru = torch.sigmoid(m_gru(xt, lt)).squeeze(0).numpy()
+                p_conv = torch.sigmoid(m_conv(xt, lt)).squeeze(0).numpy()
+                p_dice = torch.sigmoid(m_dice(xt, lt)).squeeze(0).numpy()
+                meta_xs[i] = build_meta_features(lags_list[i], [p_gru, p_conv, p_dice])
+
+    print(f"Built Level-2 OOF meta-features for {len(videos)} train videos in {time.time() - t0:.1f}s")
+
+    # Train 5-fold Level-2 LightGBM + CatBoost meta-stacker
+    lgb_meta, cat_meta = [], []
+    for fold, (tr, _) in enumerate(GroupKFold(n_splits=5).split(np.arange(len(videos)), groups=groups)):
+        X_tr = np.concatenate([meta_xs[i] for i in tr])
+        y_tr = np.concatenate([ys[i] for i in tr])
+
         m_lgb = LGBMClassifier(
             n_estimators=200,
             learning_rate=0.05,
+            num_leaves=31,
             random_state=fold,
             n_jobs=-1,
             verbose=-1,
-        )
-        m_lgb.fit(X_tr, y_tr)
-        lgb_models.append(m_lgb)
-
+        ).fit(X_tr, y_tr)
         m_cat = CatBoostClassifier(
-            iterations=400,
+            iterations=300,
             learning_rate=0.05,
-            depth=6,
+            depth=5,
             random_seed=fold,
             verbose=0,
-        )
-        m_cat.fit(X_tr, y_tr)
-        cat_models.append(m_cat)
+        ).fit(X_tr, y_tr)
 
-    print(f"Trained 5-fold LightGBM + CatBoost ensemble in {time.time() - t0:.1f}s")
+        lgb_meta.append(m_lgb)
+        cat_meta.append(m_cat)
 
-    gru_models = []
-    for fold in range(5):
-        m = ClipBiGRU(in_dim=522, hidden=96)
-        m.load_state_dict(torch.load(os.path.join(MODELS_DIR, f"bigru_fold{fold}.pt"), map_location="cpu"))
-        m.eval()
-        gru_models.append(m)
-    print(f"Loaded 5 ClipBiGRU fold weights on CPU ({time.time() - t0:.1f}s)")
-
-    conv_models = []
-    for fold in range(5):
-        m = ConvBiGRU(in_dim=522, hidden=96)
-        m.load_state_dict(torch.load(os.path.join(MODELS_DIR, f"conv_bigru_fold{fold}.pt"), map_location="cpu"))
-        m.eval()
-        conv_models.append(m)
-    print(f"Loaded 5 ConvBiGRU fold weights on CPU ({time.time() - t0:.1f}s)")
+    print(f"Trained 5-fold Level-2 Meta-Stacker (LGB + CAT) in {time.time() - t0:.1f}s")
 
     total_rows = 0
     flagged_videos = 0
@@ -228,24 +240,19 @@ def main():
                 continue
 
             X_te_lag = change(seconds)
-            p_lgb = np.mean([m.predict_proba(X_te_lag)[:, 1] for m in lgb_models], axis=0)
-            p_cat = np.mean([m.predict_proba(X_te_lag)[:, 1] for m in cat_models], axis=0)
-            p_tab = (1.0 - CAT_WEIGHT) * p_lgb + CAT_WEIGHT * p_cat
-
             X_te_full = np.hstack([seconds, X_te_lag])
             with torch.no_grad():
                 xt = torch.from_numpy(X_te_full).unsqueeze(0)
                 lt = torch.tensor([len(X_te_full)], dtype=torch.long)
-                p_gru = np.mean(
-                    [torch.sigmoid(m(xt, lt)).squeeze(0).numpy() for m in gru_models],
-                    axis=0,
-                )
-                p_conv = np.mean(
-                    [torch.sigmoid(m(xt, lt)).squeeze(0).numpy() for m in conv_models],
-                    axis=0,
-                )
+                p_gru = np.mean([torch.sigmoid(m(xt, lt)).squeeze(0).numpy() for m in gru_models], axis=0)
+                p_conv = np.mean([torch.sigmoid(m(xt, lt)).squeeze(0).numpy() for m in conv_models], axis=0)
+                p_dice = np.mean([torch.sigmoid(m(xt, lt)).squeeze(0).numpy() for m in dice_models], axis=0)
 
-            chance = TAB_WEIGHT * p_tab + GRU_WEIGHT * p_gru + CONV_WEIGHT * p_conv
+            X_meta = build_meta_features(X_te_lag, [p_gru, p_conv, p_dice])
+            p_lgb = np.mean([m.predict_proba(X_meta)[:, 1] for m in lgb_meta], axis=0)
+            p_cat = np.mean([m.predict_proba(X_meta)[:, 1] for m in cat_meta], axis=0)
+            chance = 0.5 * p_lgb + 0.5 * p_cat
+
             dur = float(row["duration"])
             segs = stretches(chance)
             if segs:
