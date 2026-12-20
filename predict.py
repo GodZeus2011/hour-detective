@@ -18,13 +18,17 @@ TRAIN_EMB = os.path.join(SCRIPT_DIR, "train", "embeddings.npz")
 TEST_CSV = os.path.join(SCRIPT_DIR, "test", "videos.csv")
 TEST_EMB = os.path.join(SCRIPT_DIR, "test", "embeddings.npz")
 OUT_CSV = os.path.join(SCRIPT_DIR, "predictions.csv")
-GRU_WEIGHT = 0.20
 MODELS_DIR = os.path.join(SCRIPT_DIR, "models")
 
-THRESHOLD = 0.60
 SMOOTH_WIDTH = 5
 MIN_SECONDS = 3
 MAX_GAP = 0
+
+TAB_WEIGHT = 0.70
+GRU_WEIGHT = 0.10
+CONV_WEIGHT = 0.20
+THRESHOLD = 0.45
+
 
 def labels(video, seconds):
     y = np.zeros(seconds, dtype=np.int8)
@@ -34,6 +38,7 @@ def labels(video, seconds):
         if e > s:
             y[s:e] = 1
     return y
+
 
 def change(x, lags=(1, 2, 3, 5, 10)):
     n = len(x)
@@ -47,6 +52,7 @@ def change(x, lags=(1, 2, 3, 5, 10)):
         columns.append(before_after)
     return np.hstack(columns)
 
+
 def shrink(x, y, ratio=3, seed=0):
     rng = np.random.default_rng(seed)
     unfocused = np.flatnonzero(y == 1)
@@ -55,6 +61,7 @@ def shrink(x, y, ratio=3, seed=0):
     focused = rng.choice(focused_all, n_keep, replace=False)
     keep = np.concatenate([unfocused, focused])
     return x[keep], y[keep]
+
 
 def stretches(chance, threshold=THRESHOLD, width=SMOOTH_WIDTH, min_seconds=MIN_SECONDS, max_gap=MAX_GAP):
     if len(chance) == 0:
@@ -76,6 +83,7 @@ def stretches(chance, threshold=THRESHOLD, width=SMOOTH_WIDTH, min_seconds=MIN_S
             merged.append([start, end])
 
     return [(start, end) for start, end in merged if end - start >= min_seconds]
+
 
 class ClipBiGRU(nn.Module):
     def __init__(self, in_dim=522, hidden=96):
@@ -99,7 +107,40 @@ class ClipBiGRU(nn.Module):
         out, _ = self.gru(packed)
         out, _ = nn.utils.rnn.pad_packed_sequence(out, batch_first=True)
         return self.head(out).squeeze(-1)
-    
+
+
+class ConvBiGRU(nn.Module):
+    def __init__(self, in_dim=522, hidden=96):
+        super().__init__()
+        self.proj = nn.Sequential(
+            nn.Linear(in_dim, 128),
+            nn.LayerNorm(128),
+            nn.GELU(),
+            nn.Dropout(0.25),
+        )
+        self.conv3 = nn.Conv1d(128, 64, kernel_size=3, padding=1)
+        self.conv7 = nn.Conv1d(128, 64, kernel_size=7, padding=3)
+        self.conv_norm = nn.LayerNorm(128)
+        self.conv_drop = nn.Dropout(0.25)
+        self.gru = nn.GRU(
+            128, hidden, num_layers=2, batch_first=True, bidirectional=True, dropout=0.25
+        )
+        self.head = nn.Linear(hidden * 2, 1)
+
+    def forward(self, x, lengths):
+        x = self.proj(x)
+        xt = x.transpose(1, 2)
+        c = torch.cat([torch.relu(self.conv3(xt)), torch.relu(self.conv7(xt))], dim=1)
+        c = c.transpose(1, 2)
+        x = self.conv_drop(self.conv_norm(x + c))
+        packed = nn.utils.rnn.pack_padded_sequence(
+            x, lengths.cpu(), batch_first=True, enforce_sorted=False
+        )
+        out, _ = self.gru(packed)
+        out, _ = nn.utils.rnn.pad_packed_sequence(out, batch_first=True)
+        return self.head(out).squeeze(-1)
+
+
 def main():
     t0 = time.time()
     test_emb = np.load(TEST_EMB)
@@ -165,6 +206,14 @@ def main():
         gru_models.append(m)
     print(f"Loaded 5 ClipBiGRU fold weights on CPU ({time.time() - t0:.1f}s)")
 
+    conv_models = []
+    for fold in range(5):
+        m = ConvBiGRU(in_dim=522, hidden=96)
+        m.load_state_dict(torch.load(os.path.join(MODELS_DIR, f"conv_bigru_fold{fold}.pt"), map_location="cpu"))
+        m.eval()
+        conv_models.append(m)
+    print(f"Loaded 5 ConvBiGRU fold weights on CPU ({time.time() - t0:.1f}s)")
+
     total_rows = 0
     flagged_videos = 0
     with open(OUT_CSV, "w", newline="", encoding="utf-8") as f:
@@ -191,8 +240,12 @@ def main():
                     [torch.sigmoid(m(xt, lt)).squeeze(0).numpy() for m in gru_models],
                     axis=0,
                 )
+                p_conv = np.mean(
+                    [torch.sigmoid(m(xt, lt)).squeeze(0).numpy() for m in conv_models],
+                    axis=0,
+                )
 
-            chance = (1.0 - GRU_WEIGHT) * p_tab + GRU_WEIGHT * p_gru
+            chance = TAB_WEIGHT * p_tab + GRU_WEIGHT * p_gru + CONV_WEIGHT * p_conv
             dur = float(row["duration"])
             segs = stretches(chance)
             if segs:
@@ -202,6 +255,7 @@ def main():
                 if start < clipped_end:
                     out.writerow([vid, float(start), clipped_end])
                     total_rows += 1
+
     print(
         f"Saved {total_rows} segment rows across {flagged_videos}/{len(test_videos)} "
         f"videos to {OUT_CSV} in {time.time() - t0:.1f}s."
