@@ -8,6 +8,9 @@ from scipy.ndimage import uniform_filter1d
 from sklearn.model_selection import GroupKFold
 from catboost import CatBoostClassifier
 
+import torch
+import torch.nn as nn
+
 CAT_WEIGHT = 0.75
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 TRAIN_JSON = os.path.join(SCRIPT_DIR, "train", "train.json")
@@ -15,6 +18,8 @@ TRAIN_EMB = os.path.join(SCRIPT_DIR, "train", "embeddings.npz")
 TEST_CSV = os.path.join(SCRIPT_DIR, "test", "videos.csv")
 TEST_EMB = os.path.join(SCRIPT_DIR, "test", "embeddings.npz")
 OUT_CSV = os.path.join(SCRIPT_DIR, "predictions.csv")
+GRU_WEIGHT = 0.20
+MODELS_DIR = os.path.join(SCRIPT_DIR, "models")
 
 THRESHOLD = 0.60
 SMOOTH_WIDTH = 5
@@ -72,7 +77,29 @@ def stretches(chance, threshold=THRESHOLD, width=SMOOTH_WIDTH, min_seconds=MIN_S
 
     return [(start, end) for start, end in merged if end - start >= min_seconds]
 
+class ClipBiGRU(nn.Module):
+    def __init__(self, in_dim=522, hidden=96):
+        super().__init__()
+        self.proj = nn.Sequential(
+            nn.Linear(in_dim, 128),
+            nn.LayerNorm(128),
+            nn.GELU(),
+            nn.Dropout(0.25),
+        )
+        self.gru = nn.GRU(
+            128, hidden, num_layers=2, batch_first=True, bidirectional=True, dropout=0.25
+        )
+        self.head = nn.Linear(hidden * 2, 1)
 
+    def forward(self, x, lengths):
+        x = self.proj(x)
+        packed = nn.utils.rnn.pack_padded_sequence(
+            x, lengths.cpu(), batch_first=True, enforce_sorted=False
+        )
+        out, _ = self.gru(packed)
+        out, _ = nn.utils.rnn.pad_packed_sequence(out, batch_first=True)
+        return self.head(out).squeeze(-1)
+    
 def main():
     t0 = time.time()
     test_emb = np.load(TEST_EMB)
@@ -130,6 +157,14 @@ def main():
 
     print(f"Trained 5-fold LightGBM + CatBoost ensemble in {time.time() - t0:.1f}s")
 
+    gru_models = []
+    for fold in range(5):
+        m = ClipBiGRU(in_dim=522, hidden=96)
+        m.load_state_dict(torch.load(os.path.join(MODELS_DIR, f"bigru_fold{fold}.pt"), map_location="cpu"))
+        m.eval()
+        gru_models.append(m)
+    print(f"Loaded 5 ClipBiGRU fold weights on CPU ({time.time() - t0:.1f}s)")
+
     total_rows = 0
     flagged_videos = 0
     with open(OUT_CSV, "w", newline="", encoding="utf-8") as f:
@@ -142,10 +177,22 @@ def main():
             seconds = test_emb[vid].astype(np.float32)
             if len(seconds) == 0:
                 continue
-            X_te = change(seconds)
-            p_lgb = np.mean([m.predict_proba(X_te)[:, 1] for m in lgb_models], axis=0)
-            p_cat = np.mean([m.predict_proba(X_te)[:, 1] for m in cat_models], axis=0)
-            chance = (1.0 - CAT_WEIGHT) * p_lgb + CAT_WEIGHT * p_cat
+
+            X_te_lag = change(seconds)
+            p_lgb = np.mean([m.predict_proba(X_te_lag)[:, 1] for m in lgb_models], axis=0)
+            p_cat = np.mean([m.predict_proba(X_te_lag)[:, 1] for m in cat_models], axis=0)
+            p_tab = (1.0 - CAT_WEIGHT) * p_lgb + CAT_WEIGHT * p_cat
+
+            X_te_full = np.hstack([seconds, X_te_lag])
+            with torch.no_grad():
+                xt = torch.from_numpy(X_te_full).unsqueeze(0)
+                lt = torch.tensor([len(X_te_full)], dtype=torch.long)
+                p_gru = np.mean(
+                    [torch.sigmoid(m(xt, lt)).squeeze(0).numpy() for m in gru_models],
+                    axis=0,
+                )
+
+            chance = (1.0 - GRU_WEIGHT) * p_tab + GRU_WEIGHT * p_gru
             dur = float(row["duration"])
             segs = stretches(chance)
             if segs:
@@ -155,7 +202,6 @@ def main():
                 if start < clipped_end:
                     out.writerow([vid, float(start), clipped_end])
                     total_rows += 1
-
     print(
         f"Saved {total_rows} segment rows across {flagged_videos}/{len(test_videos)} "
         f"videos to {OUT_CSV} in {time.time() - t0:.1f}s."
